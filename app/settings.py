@@ -15,3 +15,8 @@ class Settings(BaseSettings):
   close_spread_on_expiry: bool = False
   ntfy_topic: str
   ntfy_enabled: bool
+
+  # Risk Management
+  max_daily_loss: float = 100.0
+  max_trades_per_day: int = 10
+  risk_per_trade_percent: float = 0.01
