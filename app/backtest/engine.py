@@ -1,119 +1,275 @@
 import pandas as pd
 from loguru import logger
+from datetime import datetime
+from typing import List, Dict, Optional
+from ib_async import Order, Contract, Trade, OrderStatus, Fill, Execution, CommissionReport
+from models.bar import Bar
 from core.execution import ExecutionHandler
-from risk.manager import RiskManager
-from logs.logger import TradeLogger
+from core.trade_manager import TradeManager
+from strategy.breakout import BreakoutStrategy
 from backtest.reporting import PerformanceReport
+from models.filled_trade import FilledTrade
+
+class MockIB:
+    def __init__(self):
+        self.orders = []
+        self.trades = {} # orderId -> Trade
+        self.next_order_id = 1
+        self.client = self # mimic client.getReqId()
+        self.execDetailsEvent = self # mimic event += handler
+        self._handlers = []
+        self.accountValues = []
+
+    def getReqId(self):
+        self.next_order_id += 1
+        return self.next_order_id
+
+    def placeOrder(self, contract: Contract, order: Order):
+        # If order exists (modification), update it
+        existing = next((o for o in self.orders if o.orderId == order.orderId), None)
+        if existing:
+            existing.totalQuantity = order.totalQuantity
+            existing.lmtPrice = order.lmtPrice
+            existing.auxPrice = order.auxPrice
+            # Update corresponding trade object
+            if order.orderId in self.trades:
+                self.trades[order.orderId].order = existing
+            return self.trades.get(order.orderId)
+
+        # New order
+        if order.orderId == 0:
+            order.orderId = self.getReqId()
+
+        self.orders.append(order)
+
+        trade = Trade(contract, order, OrderStatus(status='Submitted', remaining=order.totalQuantity, filled=0, avgFillPrice=0.0), [], [])
+        self.trades[order.orderId] = trade
+        return trade
+
+    def reqMktData(self, contract, genericTickList, snapshot, regulatorySnapshot, mktDataOptions):
+        # Mock ticker
+        class MockTicker:
+            ask = 100.0
+            bid = 100.0
+            close = 100.0
+        return MockTicker()
+
+    def sleep(self, sec):
+        # Async sleep mock
+        import asyncio
+        return asyncio.sleep(0)
+
+    def __iadd__(self, handler):
+        self._handlers.append(handler)
+        return self
+
+    def emit_exec_details(self, trade, fill):
+        for handler in self._handlers:
+            handler(trade, fill)
+
+class MockIBClient:
+    def __init__(self):
+        self.ib = MockIB()
 
 class BacktestEngine:
-    """
-    Simple event-driven backtester.
-    """
-    def __init__(self, data_loader, strategy, risk_manager):
+    def __init__(self, data_loader, strategy: BreakoutStrategy, risk_manager):
         self.data_loader = data_loader
         self.strategy = strategy
         self.risk_manager = risk_manager
-        self.trades = [] # List of closed trades
-        self.equity = 10000.0 # Initial capital
 
-    def run(self, symbol, start_date, end_date):
-        """
-        Runs the backtest.
-        """
-        # Load data
-        df = self.data_loader.load_from_csv(f"{symbol}.csv") # Simplified
-        if df.empty:
-            logger.error("No data for backtest.")
-            return
+        self.mock_client = MockIBClient()
+        self.execution_handler = ExecutionHandler(self.mock_client, risk_manager)
+        self.trade_manager = TradeManager(self.mock_client)
 
+        # Hook up TradeManager to MockIB execution events
+        def on_exec(trade, fill):
+             self.trade_manager.on_execution(trade, fill.execution)
+        self.mock_client.ib += on_exec
+
+        self.filled_trades = []
+
+    def run(self, symbol: str, df: pd.DataFrame):
         logger.info(f"Starting Backtest on {symbol}...")
 
-        # Simple Backtest Loop
-        entry_price = 0.0
-        stop_loss = 0.0
-        take_profit = 0.0
-        position = 0 # 1 for Long, -1 for Short
-        entry_time = None
-
-        commission = 1.0 # per trade
-        slippage = 0.01 # per share
+        bars = []
 
         for index, row in df.iterrows():
-            close = row['close']
-            high = row['high']
-            low = row['low']
-            timestamp = row['date'] if 'date' in row else index
+            timestamp = row['date'] if 'date' in row else datetime.now()
+            bar = Bar(
+                timestamp=timestamp,
+                open=row['open'],
+                high=row['high'],
+                low=row['low'],
+                close=row['close'],
+                volume=int(row['volume'])
+            )
+            bars.append(bar)
 
-            # Check Exit if in position
-            if position != 0:
-                exit_price = 0.0
-                exit_reason = ""
+            # 1. Process Orders (Limit/Stop checks against this bar)
+            self._process_orders(bar)
 
-                # Check Stop Loss
-                if position == 1 and low <= stop_loss:
-                    exit_price = stop_loss - slippage
-                    exit_reason = "SL"
-                elif position == -1 and high >= stop_loss:
-                    exit_price = stop_loss + slippage
-                    exit_reason = "SL"
+            # 2. Update Active Trades (TradeManager)
+            # We need to map current prices.
+            current_prices = {symbol: bar.close}
+            bars_map = {symbol: bars}
+            self.trade_manager.update_trades(current_prices, bars_map)
 
-                # Check Take Profit
-                elif position == 1 and high >= take_profit:
-                    exit_price = take_profit
-                    exit_reason = "TP"
-                elif position == -1 and low <= take_profit:
-                    exit_price = take_profit
-                    exit_reason = "TP"
+            # 3. Strategy Signal
+            setup_type, entry_price, stop_loss = self.strategy.identify_setup(bars)
 
-                if exit_price != 0:
-                    pnl = (exit_price - entry_price) * position * 100 # 100 shares
-                    net_pnl = pnl - (commission * 2) # Entry + Exit comm
+            if setup_type:
+                # Calculate Size
+                account_value = 100000 # Mock
+                qty = self.strategy.calculate_position_size(account_value, entry_price, stop_loss)
 
-                    if self.risk_manager:
-                        self.risk_manager.update_trade_result(net_pnl)
+                if qty > 0:
+                    # Place Order
+                    contract = Contract()
+                    contract.symbol = symbol
+                    contract.secType = "STK"
+                    contract.exchange = "SMART"
+                    contract.currency = "USD"
 
-                    self.trades.append({
-                        "Entry Time": entry_time,
-                        "Exit Time": timestamp,
-                        "Entry Price": entry_price,
-                        "Exit Price": exit_price,
-                        "PnL": pnl,
-                        "NetPnL": net_pnl,
-                        "Reason": exit_reason
-                    })
+                    # We need to await? No, run_in_bash_session context.
+                    # ExecutionHandler is async. We should run it synchronously or mock the loop.
+                    # Since we are in a non-async loop here, we can just call the logic or run_until_complete?
+                    # But place_order is async.
+                    # Let's make a sync wrapper or just assume place_order adds to MockIB synchronously (it does mostly).
 
-                    self.equity += net_pnl
-                    position = 0
-                    logger.info(f"Trade Closed: {exit_reason} PnL: {pnl:.2f} Net: {net_pnl:.2f}")
-                    continue # Skip entry on same bar
+                    import asyncio
+                    # asyncio.run(self.execution_handler.place_order(...)) # Would fail if loop running
+                    # Hack: MockIB methods are sync. ExecutionHandler is async but only awaits sleeps/reqMktData.
+                    # MockIB.sleep is async. MockIB.reqMktData is sync (returns object).
+                    # ExecutionHandler awaits sleep.
 
-            # Check Entry (Mock Strategy: Random or Simple MA)
-            # For this Phase 1, we just need the engine to support it.
-            # Let's say we buy if close > open (Bullish candle) and not in position
-            if position == 0:
-                if close > row['open']:
-                    # Risk Check
-                    if self.risk_manager:
-                         # We need to construct a Mock Contract for check_risk
-                         # But check_risk (in simple form) just needs quantity and price for now if generic.
-                         # Actually check_risk takes (contract, action, qty, sl, price).
-                         # We can pass None for contract if RiskManager handles it (it does, mostly just checks limits).
-                         if not self.risk_manager.check_risk(None, 'BUY', 100, low - 0.5, current_price=close):
-                             continue
+                    # Simpler: Just place orders directly via MockIB for backtest to avoid async mess?
+                    # Or subclass ExecutionHandler to be sync.
+                    # Let's try running async loop for a single step.
 
-                    entry_price = close + slippage
-                    stop_loss = low - 0.5 # Tight stop
-                    take_profit = close + (close - stop_loss) * 2 # 1:2 RR
-                    position = 1
-                    entry_time = timestamp
-                    logger.info(f"Entered Long @ {entry_price:.2f} SL: {stop_loss:.2f} TP: {take_profit:.2f}")
+                    try:
+                        loop = asyncio.get_event_loop()
+                    except RuntimeError:
+                        loop = asyncio.new_event_loop()
+                        asyncio.set_event_loop(loop)
 
-        # Generate Report
-        if self.trades:
-            df_trades = pd.DataFrame(self.trades)
-            report = PerformanceReport(df_trades)
+                    loop.run_until_complete(
+                        self.execution_handler.place_order(contract, 'BUY', qty, stop_loss, limit_price=entry_price)
+                    )
+
+        # Report
+        self._generate_report()
+
+    def _process_orders(self, bar: Bar):
+        """
+        Check if any pending order in MockIB.orders is triggered by bar.
+        """
+        # Iterate copy to allow modification
+        for order in list(self.mock_client.ib.orders):
+            trade = self.mock_client.ib.trades[order.orderId]
+
+            if trade.orderStatus.status == 'Filled':
+                continue
+
+            executed = False
+            fill_price = 0.0
+
+            # MARKET / MARKETABLE LIMIT
+            if order.orderType == 'LMT':
+                 # Buy Limit: Low <= Limit
+                 if order.action == 'BUY' and bar.low <= order.lmtPrice:
+                     fill_price = min(bar.open, order.lmtPrice) if bar.open < order.lmtPrice else order.lmtPrice
+                     executed = True
+                 # Sell Limit: High >= Limit
+                 elif order.action == 'SELL' and bar.high >= order.lmtPrice:
+                     fill_price = max(bar.open, order.lmtPrice) if bar.open > order.lmtPrice else order.lmtPrice
+                     executed = True
+
+            elif order.orderType == 'STP':
+                 # Buy Stop: High >= Aux
+                 if order.action == 'BUY' and bar.high >= order.auxPrice:
+                     fill_price = max(bar.open, order.auxPrice) # Slippage?
+                     executed = True
+                 # Sell Stop: Low <= Aux
+                 elif order.action == 'SELL' and bar.low <= order.auxPrice:
+                     fill_price = min(bar.open, order.auxPrice)
+                     executed = True
+
+            if executed:
+                trade.orderStatus.status = 'Filled'
+                trade.orderStatus.filled = order.totalQuantity
+                trade.orderStatus.remaining = 0
+                trade.orderStatus.avgFillPrice = fill_price
+
+                # Create Execution/Fill objects
+                execution = Execution()
+                execution.orderId = order.orderId
+                execution.shares = order.totalQuantity
+                execution.price = fill_price
+                execution.side = order.action
+                execution.time = bar.timestamp
+
+                comm_report = CommissionReport()
+                comm_report.commission = 1.0 # Mock comm
+                comm_report.realizedPNL = 0.0 # Calc if closing?
+
+                trade.fills.append(Fill(contract=trade.contract, execution=execution, commissionReport=comm_report, time=bar.timestamp))
+
+                # If closing trade, calc PnL?
+                # Managing PnL across multiple orders is complex.
+                # FilledTrade expects "Trade" object.
+
+                # Notify TradeManager
+                # Check if this order is an Entry (Parent) or Exit (Stop/Limit)
+                # If Parent (parentId=0), it's a new trade.
+                # If Child (parentId set), it's an exit (or partial).
+                # Wait, ExecutionHandler sets parentId.
+
+                # If Entry:
+                if order.parentId == 0 and order.action == 'BUY': # Assuming Long Strategy
+                     # Find associated Stop Loss ID (it was created in ExecutionHandler)
+                     # But ExecutionHandler creates orders and returns list.
+                     # We need to know which one is the stop.
+                     # MockIB doesn't link them easily.
+                     # ExecutionHandler logic: creates parent, then stop with parentId.
+
+                     # We can find the stop order that has parentId == this orderId
+                     stop_order = next((o for o in self.mock_client.ib.orders if o.parentId == order.orderId and o.orderType == 'STP'), None)
+                     stop_id = stop_order.orderId if stop_order else 0
+                     stop_price = stop_order.auxPrice if stop_order else 0.0
+
+                     self.trade_manager.register_trade(trade.contract, trade, stop_price, stop_id)
+
+                else:
+                    # Closing trade or Partial
+                    # Find the Active Trade that owns this order?
+                    # TradeManager tracks active trades.
+                    # We need to update PnL.
+
+                    # For backtesting reporting, we need to log this execution.
+                    pass
+
+                # Emit event
+                self.mock_client.ib.emit_exec_details(trade, trade.fills[-1])
+
+    def _generate_report(self):
+        all_trades = self.trade_manager.closed_trades + self.trade_manager.active_trades
+
+        data = []
+        for t in all_trades:
+            data.append({
+                "Entry Time": t.entry_time,
+                "Symbol": t.symbol,
+                "Direction": t.direction,
+                "Entry Price": t.entry_price,
+                "PnL": t.total_pnl, # This includes realized PnL
+                "NetPnL": t.total_pnl - t.commission,
+                "Status": "Active" if t.is_active else "Closed"
+            })
+
+        df = pd.DataFrame(data)
+        if not df.empty:
+            report = PerformanceReport(df)
             report.generate_report()
-            return df_trades
+            logger.info(f"Backtest Completed. {len(df)} trades processed.")
         else:
-            logger.warning("No trades generated.")
-            return pd.DataFrame()
+            logger.warning("No trades generated during backtest.")

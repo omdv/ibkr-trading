@@ -20,3 +20,6 @@ class Settings(BaseSettings):
   max_daily_loss: float = 100.0
   max_trades_per_day: int = 10
   risk_per_trade_percent: float = 0.01
+
+  # Strategy
+  tickers: list[str] = ["SPY", "QQQ", "IWM"]
