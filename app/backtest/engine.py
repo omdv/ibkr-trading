@@ -26,7 +26,7 @@ class BacktestEngine:
             logger.error("No data for backtest.")
             return
 
-        logger.info(f"Starting Backtest on {symbol}...")
+        logger.info("Starting Backtest on {}...", symbol)
 
         # Simple Backtest Loop
         entry_price = 0.0
