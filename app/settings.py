@@ -23,3 +23,14 @@ class Settings(BaseSettings):
 
   # Strategy
   tickers: list[str] = ["SPY", "QQQ", "IWM"]
+
+  # Institutional Filters
+  institutional_filter_vwap: bool = True
+  institutional_filter_volume: bool = True
+  institutional_filter_orderflow: bool = False # Requires tick data
+  institutional_filter_level2: bool = False # Requires market depth
+  institutional_min_score: int = 1
+
+  volume_threshold: float = 1.2
+  orderflow_threshold: float = 0.3
+  level2_threshold: float = 1.0

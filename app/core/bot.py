@@ -12,6 +12,8 @@ from logs.logger import TradeLogger
 from strategy.breakout import BreakoutStrategy
 from models.bar import Bar
 from data.loader import DataLoader
+from core.sharia import ShariaFilter
+from institutional.scoring import InstitutionalFilter
 
 class TradingBot:
     def __init__(self, settings: Settings):
@@ -29,6 +31,10 @@ class TradingBot:
         )
         self.trade_logger = TradeLogger()
         self.data_loader = DataLoader(self.client.ib)
+
+        # Phase 3 Filters
+        self.sharia_filter = ShariaFilter()
+        self.institutional_filter = InstitutionalFilter(settings)
 
         # State
         self.tickers = settings.tickers
@@ -80,10 +86,13 @@ class TradingBot:
         logger.info(f"Running cycle at {datetime.now()}")
 
         # 1. Update Market Data for all tickers
-        # Use reqHistoricalData for last N bars to get complete candles
         current_prices = {}
 
         for symbol, contract in self.contracts.items():
+            # Phase 3: Sharia Filter Check
+            if not self.sharia_filter.is_compliant(symbol):
+                continue
+
             # Fetch last 30 mins
             bars_df = await self.data_loader.fetch_historical_data(
                 contract,
@@ -119,6 +128,11 @@ class TradingBot:
             setup, entry, stop = self.strategy.identify_setup(bars_list)
             if setup:
                 logger.info(f"Signal Found for {symbol}: {setup} @ {entry}, Stop {stop}")
+
+                # Phase 3: Institutional Filter
+                # Note: ticks/depth not fetched in this simple loop yet. Passing None.
+                if not self.institutional_filter.check(symbol, bars_list, entry):
+                    continue
 
                 # Check active trade
                 # Ideally TradeManager should prevent multiple trades on same symbol?

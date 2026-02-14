@@ -9,6 +9,9 @@ from core.trade_manager import TradeManager
 from strategy.breakout import BreakoutStrategy
 from backtest.reporting import PerformanceReport
 from models.filled_trade import FilledTrade
+from core.sharia import ShariaFilter
+from institutional.scoring import InstitutionalFilter
+from settings import Settings
 
 class MockIB:
     def __init__(self):
@@ -86,9 +89,29 @@ class BacktestEngine:
              self.trade_manager.on_execution(trade, fill.execution)
         self.mock_client.ib += on_exec
 
+        # Filters
+        self.sharia_filter = ShariaFilter()
+        # Mock settings for Institutional Filter
+        from settings import Settings
+        # Try to use provided risk_manager settings if available or default
+        try:
+             settings = Settings()
+        except:
+             # If env missing, use defaults or mock
+             class MockSettings(Settings):
+                 pass
+             settings = MockSettings()
+
+        self.institutional_filter = InstitutionalFilter(settings)
+
         self.filled_trades = []
 
     def run(self, symbol: str, df: pd.DataFrame):
+        # 0. Sharia Check
+        if not self.sharia_filter.is_compliant(symbol):
+            logger.warning(f"Backtest skipped for {symbol}: Sharia Non-Compliant")
+            return
+
         logger.info(f"Starting Backtest on {symbol}...")
 
         bars = []
@@ -118,6 +141,11 @@ class BacktestEngine:
             setup_type, entry_price, stop_loss = self.strategy.identify_setup(bars)
 
             if setup_type:
+                # 3.5 Institutional Filter
+                # Note: No ticks/depth in this backtest loop
+                if not self.institutional_filter.check(symbol, bars, entry_price):
+                    continue
+
                 # Calculate Size
                 account_value = 100000 # Mock
                 qty = self.strategy.calculate_position_size(account_value, entry_price, stop_loss)
